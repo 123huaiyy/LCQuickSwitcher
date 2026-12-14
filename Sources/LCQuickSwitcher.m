@@ -2,13 +2,20 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <os/lock.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
 
+#define LCQS_VERSION @"1.1.0"
+
 static NSString *const kLCSwitcherEnabledKey = @"LCGuestFloatingSwitcherEnabled";
 static NSString *const kLCSwitcherStartVisibleKey = @"LCGuestFloatingSwitcherStartVisible";
 static NSString *const kLCSwitcherTriggerModeKey = @"LCGuestFloatingSwitcherTriggerV2";
+static NSString *const kLCSwitcherAutoDimKey = @"LCGuestFloatingSwitcherAutoDim";
+static NSString *const kLCSwitcherBallSizeKey = @"LCGuestFloatingSwitcherBallSize";
+static NSString *const kLCSwitcherFirstHintKey = @"LCGuestFloatingSwitcherFirstHintShownV1";
+static NSString *const kLCSwitcherLaunchHintAlwaysKey = @"LCGuestFloatingSwitcherLaunchHintAlways";
 static NSString *const kLCSwitcherDiagKey = @"LCGuestFloatingSwitcherDiag";
 static NSString *const kLCSwitcherNormXKey = @"LCGuestFloatingSwitcherNormX";
 static NSString *const kLCSwitcherNormYKey = @"LCGuestFloatingSwitcherNormY";
@@ -21,6 +28,8 @@ typedef NS_ENUM(NSInteger, LCGuestSwitcherTriggerMode) {
     LCGuestSwitcherTriggerModeTwoFingerDoubleTap = 0,
     LCGuestSwitcherTriggerModeEdgeSwipe = 1,
     LCGuestSwitcherTriggerModeBoth = 2,
+    LCGuestSwitcherTriggerModeTwoFingerHold = 3,
+    LCGuestSwitcherTriggerModeThreeFingerTap = 4,
 };
 
 static BOOL gSwitcherInstalled = NO;
@@ -29,6 +38,12 @@ static BOOL gHandlingAppSendEvent = NO;
 static LCGuestSwitcherTriggerMode gCachedTriggerMode = LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
 static const void *kLCSwitcherTapGRKey = &kLCSwitcherTapGRKey;
 static const void *kLCSwitcherEdgeGRKey = &kLCSwitcherEdgeGRKey;
+static const void *kLCWindowHookStateKey = &kLCWindowHookStateKey; // @1 hooked app window, @(-1) ignored system/switcher window
+static UIImage *gCachedHostIcon = nil;
+static NSCache<NSString *, UIImage *> *gAppIconCache = nil;
+static dispatch_queue_t gPrewarmQueue = nil;
+static os_unfair_lock gClassCacheLock = OS_UNFAIR_LOCK_INIT;
+static CFMutableDictionaryRef gSafeMultiTouchClassCache = NULL;
 
 @interface NSObject (LCSwitcherSharedUtilsSelectors)
 + (NSURL *)appGroupPath;
@@ -106,38 +121,65 @@ static NSString *LCQSLoc(NSString *key) {
     NSDictionary<NSString *, NSString *> *zhHans = @{
         @"lc.utils.requireAuthentication": @"需要验证。",
         @"lc.switcher.title": @"快速切换",
+        @"lc.switcher.settingsTitle": @"悬浮球设置",
         @"lc.switcher.hideBall": @"隐藏悬浮球",
         @"lc.switcher.returnHome": @"返回 LiveContainer 主界面",
         @"lc.switcher.shownHint": @"悬浮球已显示 · 双指双击可隐藏",
         @"lc.switcher.shownHintEdge": @"悬浮球已显示 · 右侧边缘左滑可隐藏",
+        @"lc.switcher.shownHintHold": @"悬浮球已显示 · 双指长按 0.35 秒可隐藏",
+        @"lc.switcher.shownHintThree": @"悬浮球已显示 · 三指轻点一下可隐藏",
+        @"lc.switcher.readyPrefix": @"快速切换已就绪",
         @"lc.switcher.currentApp %@": @"当前应用: %@",
         @"lc.switcher.otherApps": @"其他应用",
         @"lc.switcher.noOtherApps": @"暂无其他已安装应用",
         @"lc.switcher.builtInTools": @"内置工具",
+        @"lc.switcher.trigger.doubleTap": @"双指双击屏幕",
+        @"lc.switcher.trigger.edgeSwipe": @"右侧边缘向左轻滑",
+        @"lc.switcher.trigger.both": @"双指双击 + 右侧边缘左滑",
+        @"lc.switcher.trigger.hold": @"双指长按 0.35 秒（推荐）",
+        @"lc.switcher.trigger.threeTap": @"三指轻点一下",
     };
     NSDictionary<NSString *, NSString *> *zhHant = @{
         @"lc.utils.requireAuthentication": @"需要驗證。",
         @"lc.switcher.title": @"快速切換",
+        @"lc.switcher.settingsTitle": @"懸浮球設定",
         @"lc.switcher.hideBall": @"隱藏懸浮球",
         @"lc.switcher.returnHome": @"返回 LiveContainer 主畫面",
         @"lc.switcher.shownHint": @"懸浮球已顯示 · 雙指雙擊可隱藏",
         @"lc.switcher.shownHintEdge": @"懸浮球已顯示 · 右側邊緣左滑可隱藏",
+        @"lc.switcher.shownHintHold": @"懸浮球已顯示 · 雙指長按 0.35 秒可隱藏",
+        @"lc.switcher.shownHintThree": @"懸浮球已顯示 · 三指輕點一下可隱藏",
+        @"lc.switcher.readyPrefix": @"快速切換已就緒",
         @"lc.switcher.currentApp %@": @"目前 App: %@",
         @"lc.switcher.otherApps": @"其他 App",
         @"lc.switcher.noOtherApps": @"暫無其他已安裝 App",
         @"lc.switcher.builtInTools": @"內建工具",
+        @"lc.switcher.trigger.doubleTap": @"雙指雙擊螢幕",
+        @"lc.switcher.trigger.edgeSwipe": @"右側邊緣向左輕滑",
+        @"lc.switcher.trigger.both": @"雙指雙擊 + 右側邊緣左滑",
+        @"lc.switcher.trigger.hold": @"雙指長按 0.35 秒（推薦）",
+        @"lc.switcher.trigger.threeTap": @"三指輕點一下",
     };
     NSDictionary<NSString *, NSString *> *en = @{
         @"lc.utils.requireAuthentication": @"Authentication Required.",
         @"lc.switcher.title": @"Quick Switcher",
+        @"lc.switcher.settingsTitle": @"Switcher Settings",
         @"lc.switcher.hideBall": @"Hide Floating Ball",
         @"lc.switcher.returnHome": @"Return to LiveContainer",
         @"lc.switcher.shownHint": @"Floating ball shown · 2-finger double tap to hide",
         @"lc.switcher.shownHintEdge": @"Floating ball shown · Swipe inward from right edge to hide",
+        @"lc.switcher.shownHintHold": @"Floating ball shown · 2-finger hold 0.35s to hide",
+        @"lc.switcher.shownHintThree": @"Floating ball shown · 3-finger tap to hide",
+        @"lc.switcher.readyPrefix": @"Quick Switcher Ready",
         @"lc.switcher.currentApp %@": @"Current: %@",
         @"lc.switcher.otherApps": @"Other Apps",
         @"lc.switcher.noOtherApps": @"No other installed apps",
         @"lc.switcher.builtInTools": @"Built-in Tools",
+        @"lc.switcher.trigger.doubleTap": @"Two-Finger Double Tap",
+        @"lc.switcher.trigger.edgeSwipe": @"Right-Edge Swipe Left",
+        @"lc.switcher.trigger.both": @"2-Finger Double Tap + Edge Swipe",
+        @"lc.switcher.trigger.hold": @"Two-Finger Hold 0.35s (Easy)",
+        @"lc.switcher.trigger.threeTap": @"Three-Finger Single Tap",
     };
     NSDictionary<NSString *, NSString *> *table = isZhHans ? zhHans : (isZhHant ? zhHant : en);
     return table[key] ?: en[key] ?: key;
@@ -174,7 +216,7 @@ static BOOL LCRefreshSwitcherEnabledFlag(void) {
     gCachedEnabled = raw ? [raw boolValue] : YES;
     id modeRaw = shared ? [shared objectForKey:kLCSwitcherTriggerModeKey] : nil;
     NSInteger modeVal = modeRaw ? [modeRaw integerValue] : LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
-    if (modeVal < LCGuestSwitcherTriggerModeTwoFingerDoubleTap || modeVal > LCGuestSwitcherTriggerModeBoth) {
+    if (modeVal < LCGuestSwitcherTriggerModeTwoFingerDoubleTap || modeVal > LCGuestSwitcherTriggerModeThreeFingerTap) {
         modeVal = LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
     }
     gCachedTriggerMode = (LCGuestSwitcherTriggerMode)modeVal;
@@ -187,6 +229,53 @@ static BOOL LCTriggerAllowsEdgeSwipe(void) {
 
 static BOOL LCTriggerAllowsTwoFingerDoubleTap(void) {
     return gCachedTriggerMode == LCGuestSwitcherTriggerModeTwoFingerDoubleTap || gCachedTriggerMode == LCGuestSwitcherTriggerModeBoth;
+}
+
+static BOOL LCTriggerAllowsTwoFingerHold(void) {
+    return gCachedTriggerMode == LCGuestSwitcherTriggerModeTwoFingerHold;
+}
+
+static BOOL LCTriggerAllowsThreeFingerTap(void) {
+    return gCachedTriggerMode == LCGuestSwitcherTriggerModeThreeFingerTap;
+}
+
+static BOOL LCTriggerNeedsMultiTouch(void) {
+    return gCachedTriggerMode != LCGuestSwitcherTriggerModeEdgeSwipe;
+}
+
+static BOOL LCShouldAutoDimBall(void) {
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    id raw = shared ? [shared objectForKey:kLCSwitcherAutoDimKey] : nil;
+    return raw ? [raw boolValue] : YES;
+}
+
+static CGFloat LCCurrentBallDiameter(void) {
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    id raw = shared ? [shared objectForKey:kLCSwitcherBallSizeKey] : nil;
+    NSInteger idx = raw ? [raw integerValue] : 1;
+    if (idx == 0) return 40.0;
+    if (idx == 2) return 54.0;
+    return 46.0;
+}
+
+static NSString *LCNameForTriggerMode(LCGuestSwitcherTriggerMode mode) {
+    switch (mode) {
+        case LCGuestSwitcherTriggerModeEdgeSwipe: return LCQSLoc(@"lc.switcher.trigger.edgeSwipe");
+        case LCGuestSwitcherTriggerModeBoth: return LCQSLoc(@"lc.switcher.trigger.both");
+        case LCGuestSwitcherTriggerModeTwoFingerHold: return LCQSLoc(@"lc.switcher.trigger.hold");
+        case LCGuestSwitcherTriggerModeThreeFingerTap: return LCQSLoc(@"lc.switcher.trigger.threeTap");
+        case LCGuestSwitcherTriggerModeTwoFingerDoubleTap:
+        default: return LCQSLoc(@"lc.switcher.trigger.doubleTap");
+    }
+}
+
+static NSString *LCShownHintKeyForTriggerMode(LCGuestSwitcherTriggerMode mode) {
+    switch (mode) {
+        case LCGuestSwitcherTriggerModeEdgeSwipe: return @"lc.switcher.shownHintEdge";
+        case LCGuestSwitcherTriggerModeTwoFingerHold: return @"lc.switcher.shownHintHold";
+        case LCGuestSwitcherTriggerModeThreeFingerTap: return @"lc.switcher.shownHintThree";
+        default: return @"lc.switcher.shownHint";
+    }
 }
 
 static BOOL LCShouldStartSwitcherVisible(void) {
@@ -315,7 +404,13 @@ static UIImage *LCLoadBundlePlistIcon(NSString *bundlePath, NSDictionary *infoPl
     return nil;
 }
 
+static UIImage *LCFastCachedHostIcon(void) {
+    if (gCachedHostIcon) return gCachedHostIcon;
+    return nil;
+}
+
 static UIImage *LCLoadHostAppIcon(void) {
+    if (gCachedHostIcon) return gCachedHostIcon;
     NSBundle *host = LCQSMainBundle() ?: NSBundle.mainBundle;
     if ([host.bundleURL.pathExtension isEqualToString:@"appex"]) {
         NSURL *appURL = host.bundleURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
@@ -325,15 +420,17 @@ static UIImage *LCLoadHostAppIcon(void) {
     if (groupLC.length > 0) {
         NSString *cachedHostIcon = [groupLC stringByAppendingPathComponent:@"SwitcherIcons/lchost.png"];
         UIImage *cached = [UIImage imageWithContentsOfFile:cachedHostIcon];
-        if (cached) return cached;
+        if (cached) { gCachedHostIcon = cached; return cached; }
     }
     NSArray<NSString *> *candidates = @[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"DefaultIcon.png"];
     for (NSString *name in candidates) {
         NSString *p = [host.bundlePath stringByAppendingPathComponent:name];
         UIImage *img = [UIImage imageWithContentsOfFile:p];
-        if (img) return img;
+        if (img) { gCachedHostIcon = img; return img; }
     }
-    return LCLoadBundlePlistIcon(host.bundlePath, host.infoDictionary);
+    UIImage *fallback = LCLoadBundlePlistIcon(host.bundlePath, host.infoDictionary);
+    if (fallback) gCachedHostIcon = fallback;
+    return fallback;
 }
 
 static UIImage *LCLoadIconForSwitcherItem(LCGuestSwitcherAppItem *item, BOOL darkModeIcon) {
@@ -749,7 +846,9 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 
 @interface LCGuestSwitcherAppCell : UIControl
 @property (nonatomic, strong) LCGuestSwitcherAppItem *item;
+@property (nonatomic, strong) UIImageView *iconImageView;
 - (instancetype)initWithItem:(LCGuestSwitcherAppItem *)item icon:(nullable UIImage *)icon;
+- (void)applyLoadedIconImage:(UIImage *)icon;
 @end
 
 @implementation LCGuestSwitcherAppCell
@@ -770,18 +869,8 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         iconView.layer.borderWidth = 0.5;
         iconView.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
         iconView.userInteractionEnabled = NO;
-        if (icon) {
-            iconView.image = icon;
-        } else {
-            iconView.backgroundColor = [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.8];
-            iconView.tintColor = UIColor.secondaryLabelColor;
-            iconView.contentMode = UIViewContentModeCenter;
-            NSString *symName = item.isBuiltIn
-                ? ([item.relativeBundlePath isEqualToString:@"builtinSideStore"] ? @"arrow.down.app.fill" : @"ladybug.fill")
-                : @"app.fill";
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIFontWeightMedium];
-            iconView.image = [UIImage systemImageNamed:symName withConfiguration:cfg];
-        }
+        _iconImageView = iconView;
+        [self applyLoadedIconImage:icon];
         [self addSubview:iconView];
 
         if (item.isLocked || item.isJITNeeded) {
@@ -835,6 +924,23 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     return self;
 }
 
+- (void)applyLoadedIconImage:(UIImage *)icon {
+    if (icon) {
+        self.iconImageView.backgroundColor = UIColor.clearColor;
+        self.iconImageView.image = icon;
+        self.iconImageView.contentMode = UIViewContentModeScaleAspectFill;
+    } else {
+        self.iconImageView.backgroundColor = [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.8];
+        self.iconImageView.tintColor = UIColor.secondaryLabelColor;
+        self.iconImageView.contentMode = UIViewContentModeCenter;
+        NSString *symName = self.item.isBuiltIn
+            ? ([self.item.relativeBundlePath isEqualToString:@"builtinSideStore"] ? @"arrow.down.app.fill" : @"ladybug.fill")
+            : @"app.fill";
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIFontWeightMedium];
+        self.iconImageView.image = [UIImage systemImageNamed:symName withConfiguration:cfg];
+    }
+}
+
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
     [UIView animateWithDuration:0.12 animations:^{
@@ -852,9 +958,14 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 @property (nonatomic, strong) UIImageView *ballIconView;
 @property (nonatomic, strong) UIView *backdropView;
 @property (nonatomic, strong) UIVisualEffectView *panelCard;
+@property (nonatomic, strong) UIImageView *panelHeaderBadge;
+@property (nonatomic, strong) UILabel *panelTitleLabel;
 @property (nonatomic, strong) UILabel *panelSubtitleLabel;
+@property (nonatomic, strong) UIButton *settingsButton;
 @property (nonatomic, strong) UIScrollView *appsScrollView;
 @property (nonatomic, strong) UIStackView *appsGridStack;
+@property (nonatomic, strong) UIScrollView *settingsScrollView;
+@property (nonatomic, strong) UIStackView *settingsStack;
 @property (nonatomic, strong) UIView *toastView;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) NSLayoutConstraint *panelWidthConstraint;
@@ -862,6 +973,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 @property (nonatomic, strong) NSLayoutConstraint *scrollHeightConstraint;
 @property (nonatomic, assign) BOOL isBallVisible;
 @property (nonatomic, assign) BOOL isPanelExpanded;
+@property (nonatomic, assign) BOOL isShowingSettings;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, strong, nullable) NSTimer *idleDimTimer;
 @property (nonatomic, strong, nullable) NSTimer *toastDismissTimer;
@@ -869,6 +981,8 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 - (void)showBallAnimated:(BOOL)animated showHint:(BOOL)showHint fromRightEdge:(BOOL)fromRightEdge suggestedCenterY:(CGFloat)suggestedY;
 - (void)hideBallAnimated:(BOOL)animated;
 - (void)collapsePanelAnimated:(BOOL)animated;
+- (void)applyHostIconIfReady:(nullable UIImage *)icon;
+- (void)showToastWithText:(NSString *)text duration:(NSTimeInterval)duration;
 @end
 
 @implementation LCGuestSwitcherWindow
@@ -957,7 +1071,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 #pragma mark - View Construction
 
 - (void)buildFloatingBall {
-    CGFloat size = 46.0;
+    CGFloat size = LCCurrentBallDiameter();
     UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
     ball.layer.cornerRadius = size * 0.5;
     ball.layer.shadowColor = UIColor.blackColor.CGColor;
@@ -977,14 +1091,14 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     blurView.userInteractionEnabled = NO;
     [ball addSubview:blurView];
 
-    UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectInset(ball.bounds, 8.0, 8.0)];
+    UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectInset(ball.bounds, MAX(6.0, round(size * 0.17)), MAX(6.0, round(size * 0.17)))];
     iconView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     iconView.layer.cornerRadius = 8.0;
     iconView.layer.cornerCurve = kCACornerCurveContinuous;
     iconView.clipsToBounds = YES;
     iconView.userInteractionEnabled = NO;
 
-    UIImage *hostIcon = LCLoadHostAppIcon();
+    UIImage *hostIcon = LCFastCachedHostIcon();
     if (hostIcon) {
         iconView.image = hostIcon;
         iconView.contentMode = UIViewContentModeScaleAspectFill;
@@ -1044,7 +1158,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     lcBadge.layer.cornerRadius = 7.0;
     lcBadge.layer.cornerCurve = kCACornerCurveContinuous;
     lcBadge.clipsToBounds = YES;
-    UIImage *hostIcon = LCLoadHostAppIcon();
+    UIImage *hostIcon = LCFastCachedHostIcon();
     if (hostIcon) {
         lcBadge.image = hostIcon;
         lcBadge.contentMode = UIViewContentModeScaleAspectFill;
@@ -1054,6 +1168,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         lcBadge.contentMode = UIViewContentModeScaleAspectFit;
     }
     [header addSubview:lcBadge];
+    self.panelHeaderBadge = lcBadge;
 
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1061,6 +1176,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
     titleLabel.textColor = UIColor.labelColor;
     [header addSubview:titleLabel];
+    self.panelTitleLabel = titleLabel;
 
     UILabel *subtitleLabel = [[UILabel alloc] init];
     subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1069,6 +1185,16 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [header addSubview:subtitleLabel];
     self.panelSubtitleLabel = subtitleLabel;
+
+    UIButton *settingsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    settingsBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *gearCfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIFontWeightMedium];
+    [settingsBtn setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:gearCfg] forState:UIControlStateNormal];
+    settingsBtn.tintColor = UIColor.secondaryLabelColor;
+    settingsBtn.accessibilityLabel = LCQSLoc(@"lc.switcher.settingsTitle");
+    [settingsBtn addTarget:self action:@selector(handleSettingsButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:settingsBtn];
+    self.settingsButton = settingsBtn;
 
     UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     hideBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1092,13 +1218,17 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     div1.backgroundColor = [UIColor.separatorColor colorWithAlphaComponent:0.35];
     [content addSubview:div1];
 
+    UIView *bodyContainer = [[UIView alloc] init];
+    bodyContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:bodyContainer];
+
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.showsVerticalScrollIndicator = YES;
     scroll.alwaysBounceVertical = NO;
     scroll.delaysContentTouches = NO;
     scroll.canCancelContentTouches = YES;
-    [content addSubview:scroll];
+    [bodyContainer addSubview:scroll];
     self.appsScrollView = scroll;
 
     UIStackView *gridStack = [[UIStackView alloc] init];
@@ -1108,6 +1238,24 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     gridStack.alignment = UIStackViewAlignmentFill;
     [scroll addSubview:gridStack];
     self.appsGridStack = gridStack;
+
+    UIScrollView *settingsScroll = [[UIScrollView alloc] init];
+    settingsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    settingsScroll.showsVerticalScrollIndicator = YES;
+    settingsScroll.alwaysBounceVertical = NO;
+    settingsScroll.delaysContentTouches = NO;
+    settingsScroll.canCancelContentTouches = YES;
+    settingsScroll.hidden = YES;
+    [bodyContainer addSubview:settingsScroll];
+    self.settingsScrollView = settingsScroll;
+
+    UIStackView *settingsStack = [[UIStackView alloc] init];
+    settingsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    settingsStack.axis = UILayoutConstraintAxisVertical;
+    settingsStack.spacing = 8.0;
+    settingsStack.alignment = UIStackViewAlignmentFill;
+    [settingsScroll addSubview:settingsStack];
+    self.settingsStack = settingsStack;
 
     UIView *div2 = [[UIView alloc] init];
     div2.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1131,7 +1279,7 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 
     self.panelWidthConstraint = [card.widthAnchor constraintEqualToConstant:336];
     self.panelMaxHeightConstraint = [card.heightAnchor constraintLessThanOrEqualToConstant:440];
-    self.scrollHeightConstraint = [scroll.heightAnchor constraintEqualToConstant:160];
+    self.scrollHeightConstraint = [bodyContainer.heightAnchor constraintEqualToConstant:160];
     self.scrollHeightConstraint.priority = UILayoutPriorityDefaultHigh;
 
     [NSLayoutConstraint activateConstraints:@[
@@ -1152,11 +1300,11 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 
         [titleLabel.leadingAnchor constraintEqualToAnchor:lcBadge.trailingAnchor constant:9],
         [titleLabel.topAnchor constraintEqualToAnchor:header.topAnchor constant:1],
-        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:hideBtn.leadingAnchor constant:-6],
+        [titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:settingsBtn.leadingAnchor constant:-6],
 
         [subtitleLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
         [subtitleLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:1],
-        [subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:hideBtn.leadingAnchor constant:-6],
+        [subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:settingsBtn.leadingAnchor constant:-6],
 
         [closeBtn.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
         [closeBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
@@ -1168,15 +1316,25 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         [hideBtn.widthAnchor constraintEqualToConstant:30],
         [hideBtn.heightAnchor constraintEqualToConstant:30],
 
+        [settingsBtn.trailingAnchor constraintEqualToAnchor:hideBtn.leadingAnchor constant:-4],
+        [settingsBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [settingsBtn.widthAnchor constraintEqualToConstant:30],
+        [settingsBtn.heightAnchor constraintEqualToConstant:30],
+
         [div1.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:10],
         [div1.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
         [div1.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [div1.heightAnchor constraintEqualToConstant:0.5],
 
-        [scroll.topAnchor constraintEqualToAnchor:div1.bottomAnchor constant:10],
-        [scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
-        [scroll.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+        [bodyContainer.topAnchor constraintEqualToAnchor:div1.bottomAnchor constant:10],
+        [bodyContainer.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+        [bodyContainer.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
         self.scrollHeightConstraint,
+
+        [scroll.topAnchor constraintEqualToAnchor:bodyContainer.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:bodyContainer.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:bodyContainer.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:bodyContainer.trailingAnchor],
 
         [gridStack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [gridStack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
@@ -1184,7 +1342,18 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         [gridStack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [gridStack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
 
-        [div2.topAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:10],
+        [settingsScroll.topAnchor constraintEqualToAnchor:bodyContainer.topAnchor],
+        [settingsScroll.bottomAnchor constraintEqualToAnchor:bodyContainer.bottomAnchor],
+        [settingsScroll.leadingAnchor constraintEqualToAnchor:bodyContainer.leadingAnchor],
+        [settingsScroll.trailingAnchor constraintEqualToAnchor:bodyContainer.trailingAnchor],
+
+        [settingsStack.topAnchor constraintEqualToAnchor:settingsScroll.contentLayoutGuide.topAnchor],
+        [settingsStack.leadingAnchor constraintEqualToAnchor:settingsScroll.contentLayoutGuide.leadingAnchor],
+        [settingsStack.trailingAnchor constraintEqualToAnchor:settingsScroll.contentLayoutGuide.trailingAnchor],
+        [settingsStack.bottomAnchor constraintEqualToAnchor:settingsScroll.contentLayoutGuide.bottomAnchor],
+        [settingsStack.widthAnchor constraintEqualToAnchor:settingsScroll.frameLayoutGuide.widthAnchor],
+
+        [div2.topAnchor constraintEqualToAnchor:bodyContainer.bottomAnchor constant:10],
         [div2.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
         [div2.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [div2.heightAnchor constraintEqualToConstant:0.5],
@@ -1294,22 +1463,59 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     }
 }
 
+- (void)applyHostIconIfReady:(nullable UIImage *)icon {
+    if (!icon) return;
+    if (self.ballIconView) {
+        self.ballIconView.image = icon;
+        self.ballIconView.contentMode = UIViewContentModeScaleAspectFill;
+    }
+    if (self.panelHeaderBadge) {
+        self.panelHeaderBadge.image = icon;
+        self.panelHeaderBadge.contentMode = UIViewContentModeScaleAspectFill;
+    }
+}
+
+- (void)updateBallSizeAnimated:(BOOL)animated {
+    CGFloat size = LCCurrentBallDiameter();
+    CGFloat inset = MAX(6.0, round(size * 0.17));
+    void (^applySize)(void) = ^{
+        CGPoint center = self.ballContainer.center;
+        self.ballContainer.bounds = CGRectMake(0, 0, size, size);
+        self.ballContainer.layer.cornerRadius = size * 0.5;
+        self.ballContainer.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.ballContainer.bounds].CGPath;
+        self.ballBlurView.layer.cornerRadius = size * 0.5;
+        self.ballIconView.frame = CGRectInset(self.ballContainer.bounds, inset, inset);
+        if (!CGPointEqualToPoint(center, CGPointZero)) {
+            self.ballContainer.center = center;
+        }
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.22 animations:applySize completion:^(__unused BOOL finished) {
+            [self applySavedBallPositionAnimated:YES];
+        }];
+    } else {
+        applySize();
+        [self applySavedBallPositionAnimated:NO];
+    }
+}
+
 - (void)resetIdleDimTimer {
     [self.idleDimTimer invalidate];
     self.idleDimTimer = nil;
     if (!self.isBallVisible || self.isPanelExpanded) return;
     self.ballContainer.alpha = 1.0;
+    if (!LCShouldAutoDimBall()) return;
     __weak typeof(self) weakSelf = self;
     self.idleDimTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(__unused NSTimer *timer) {
-        if (weakSelf.isBallVisible && !weakSelf.isPanelExpanded) {
+        if (weakSelf.isBallVisible && !weakSelf.isPanelExpanded && LCShouldAutoDimBall()) {
             [UIView animateWithDuration:0.35 animations:^{
-                weakSelf.ballContainer.alpha = 0.72;
+                weakSelf.ballContainer.alpha = 0.68;
             }];
         }
     }];
 }
 
-- (void)showToastWithText:(NSString *)text {
+- (void)showToastWithText:(NSString *)text duration:(NSTimeInterval)duration {
     [self.toastDismissTimer invalidate];
     self.toastDismissTimer = nil;
     self.toastLabel.text = text;
@@ -1319,13 +1525,20 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         self.toastView.alpha = 1.0;
     }];
     __weak typeof(self) weakSelf = self;
-    self.toastDismissTimer = [NSTimer scheduledTimerWithTimeInterval:1.6 repeats:NO block:^(__unused NSTimer *timer) {
+    self.toastDismissTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(1.0, duration) repeats:NO block:^(__unused NSTimer *timer) {
         [UIView animateWithDuration:0.25 animations:^{
             weakSelf.toastView.alpha = 0.0;
         } completion:^(__unused BOOL finished) {
             weakSelf.toastView.hidden = YES;
+            if (!weakSelf.isBallVisible && !weakSelf.isPanelExpanded) {
+                weakSelf.view.window.hidden = YES;
+            }
         }];
     }];
+}
+
+- (void)showToastWithText:(NSString *)text {
+    [self showToastWithText:text duration:1.6];
 }
 
 #pragma mark - Show / Hide / Expand / Collapse
@@ -1375,12 +1588,6 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
         [win addSubview:self.view];
     } else if (!CGRectIsEmpty(win.bounds) && !CGRectEqualToRect(self.view.frame, win.bounds)) {
         self.view.frame = win.bounds;
-    }
-    if (!win.isKeyWindow) {
-        [win makeKeyAndVisible];
-        if (prevKey && win.isKeyWindow && !self.isPanelExpanded) {
-            [prevKey makeKeyWindow];
-        }
     }
 
     self.isBallVisible = YES;
@@ -1433,10 +1640,8 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     }
 
     if (showHint) {
-        NSString *hintKey = (gCachedTriggerMode == LCGuestSwitcherTriggerModeTwoFingerDoubleTap)
-            ? @"lc.switcher.shownHint"
-            : @"lc.switcher.shownHintEdge";
-        [self showToastWithText:LCQSLoc(hintKey)];
+        NSString *hintKey = LCShownHintKeyForTriggerMode(gCachedTriggerMode);
+        [self showToastWithText:LCQSLoc(hintKey) duration:1.6];
     }
 }
 
@@ -1486,15 +1691,16 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     CGFloat safeH = MAX(220.0, self.view.bounds.size.height - safe.top - safe.bottom);
     BOOL isWide = safeW >= 540.0;
     CGFloat cardW = MIN(safeW - 28.0, isWide ? 430.0 : 344.0);
-    CGFloat maxCardH = MIN(safeH - 24.0, isWide ? 340.0 : 460.0);
+    CGFloat maxCardH = MIN(safeH - 24.0, isWide ? 360.0 : 500.0);
     self.panelWidthConstraint.constant = cardW;
     self.panelMaxHeightConstraint.constant = maxCardH;
 
     CGFloat maxScrollH = MAX(88.0, maxCardH - 134.0);
-    [self.appsGridStack layoutIfNeeded];
-    CGFloat contentH = [self.appsGridStack systemLayoutSizeFittingSize:CGSizeMake(cardW - 24.0, UILayoutFittingCompressedSize.height)
-                                         withHorizontalFittingPriority:UILayoutPriorityRequired
-                                               verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+    UIStackView *activeStack = self.isShowingSettings ? self.settingsStack : self.appsGridStack;
+    [activeStack layoutIfNeeded];
+    CGFloat contentH = [activeStack systemLayoutSizeFittingSize:CGSizeMake(cardW - 24.0, UILayoutFittingCompressedSize.height)
+                                  withHorizontalFittingPriority:UILayoutPriorityRequired
+                                        verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
     self.scrollHeightConstraint.constant = MIN(MAX(contentH, 56.0), maxScrollH);
 }
 
@@ -1506,7 +1712,10 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 
     NSString *currentName = nil;
     NSArray<LCGuestSwitcherAppItem *> *items = LCLoadOtherSwitcherApps(&currentName);
-    self.panelSubtitleLabel.text = [NSString stringWithFormat:LCQSLoc(@"lc.switcher.currentApp %@"), currentName ?: @"App"];
+    if (!self.isShowingSettings) {
+        self.panelTitleLabel.text = LCQSLoc(@"lc.switcher.title");
+        self.panelSubtitleLabel.text = [NSString stringWithFormat:LCQSLoc(@"lc.switcher.currentApp %@"), currentName ?: @"App"];
+    }
 
     NSMutableArray<LCGuestSwitcherAppItem *> *regularItems = [NSMutableArray array];
     NSMutableArray<LCGuestSwitcherAppItem *> *builtInItems = [NSMutableArray array];
@@ -1543,8 +1752,22 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
                 NSUInteger itemIndex = idx + (NSUInteger)col;
                 if (itemIndex < list.count) {
                     LCGuestSwitcherAppItem *item = list[itemIndex];
-                    UIImage *icon = LCLoadIconForSwitcherItem(item, darkModeIcon);
-                    LCGuestSwitcherAppCell *cell = [[LCGuestSwitcherAppCell alloc] initWithItem:item icon:icon];
+                    NSString *cacheKey = [NSString stringWithFormat:@"%@|%d", item.relativeBundlePath, darkModeIcon ? 1 : 0];
+                    UIImage *cachedIcon = gAppIconCache ? [gAppIconCache objectForKey:cacheKey] : nil;
+                    LCGuestSwitcherAppCell *cell = [[LCGuestSwitcherAppCell alloc] initWithItem:item icon:cachedIcon];
+                    if (!cachedIcon) {
+                        __weak LCGuestSwitcherAppCell *weakCell = cell;
+                        dispatch_queue_t q = gPrewarmQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                        dispatch_async(q, ^{
+                            UIImage *loaded = LCLoadIconForSwitcherItem(item, darkModeIcon);
+                            if (loaded) {
+                                if (gAppIconCache) [gAppIconCache setObject:loaded forKey:cacheKey];
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    [weakCell applyLoadedIconImage:loaded];
+                                });
+                            }
+                        });
+                    }
                     [cell addTarget:self action:@selector(handleAppCellTapped:) forControlEvents:UIControlEventTouchUpInside];
                     [cell.heightAnchor constraintEqualToConstant:84.0].active = YES;
                     [row addArrangedSubview:cell];
@@ -1578,12 +1801,251 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     [self updatePanelSizingConstraints];
 }
 
+- (void)reloadPanelSettings {
+    for (UIView *v in [self.settingsStack.arrangedSubviews copy]) {
+        [self.settingsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    LCRefreshSwitcherEnabledFlag();
+    self.panelTitleLabel.text = LCQSLoc(@"lc.switcher.settingsTitle");
+    self.panelSubtitleLabel.text = @"修改后立即生效 · 与宿主设置同步";
+
+    UILabel *trigHdr = [[UILabel alloc] init];
+    trigHdr.text = @"呼出 / 隐藏手势（选择更顺手的方式）";
+    trigHdr.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    trigHdr.textColor = UIColor.secondaryLabelColor;
+    [self.settingsStack addArrangedSubview:trigHdr];
+
+    NSArray<NSDictionary *> *options = @[
+        @{@"mode": @(LCGuestSwitcherTriggerModeTwoFingerHold), @"title": @"双指长按 0.35 秒（推荐·不累手）", @"sub": @"两指轻触屏幕静止 0.35 秒即可显示或隐藏"},
+        @{@"mode": @(LCGuestSwitcherTriggerModeTwoFingerDoubleTap), @"title": @"双指双击屏幕", @"sub": @"双指快速轻点两下显示或隐藏悬浮球"},
+        @{@"mode": @(LCGuestSwitcherTriggerModeThreeFingerTap), @"title": @"三指轻点一下", @"sub": @"三指同时轻点屏幕一下即可显示或隐藏"},
+        @{@"mode": @(LCGuestSwitcherTriggerModeEdgeSwipe), @"title": @"右侧边缘向左轻滑", @"sub": @"从屏幕最右侧边缘向左滑出悬浮球"},
+        @{@"mode": @(LCGuestSwitcherTriggerModeBoth), @"title": @"双指双击 + 右侧边缘左滑", @"sub": @"同时支持两种方式呼出与隐藏"},
+    ];
+
+    for (NSDictionary *opt in options) {
+        NSInteger modeVal = [opt[@"mode"] integerValue];
+        BOOL selected = (gCachedTriggerMode == modeVal);
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = modeVal;
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        btn.layer.cornerRadius = 12.0;
+        if (@available(iOS 13.0, *)) btn.layer.cornerCurve = kCACornerCurveContinuous;
+        btn.backgroundColor = selected
+            ? [UIColor.systemBlueColor colorWithAlphaComponent:0.15]
+            : [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.65];
+        btn.layer.borderWidth = selected ? 1.5 : 0.5;
+        btn.layer.borderColor = selected
+            ? UIColor.systemBlueColor.CGColor
+            : [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+        [btn addTarget:self action:@selector(handleTriggerOptionTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *tl = [[UILabel alloc] init];
+        tl.translatesAutoresizingMaskIntoConstraints = NO;
+        tl.text = opt[@"title"];
+        tl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+        tl.textColor = selected ? UIColor.systemBlueColor : UIColor.labelColor;
+        tl.userInteractionEnabled = NO;
+
+        UILabel *sl = [[UILabel alloc] init];
+        sl.translatesAutoresizingMaskIntoConstraints = NO;
+        sl.text = opt[@"sub"];
+        sl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
+        sl.textColor = UIColor.secondaryLabelColor;
+        sl.userInteractionEnabled = NO;
+
+        UIImageView *check = [[UIImageView alloc] init];
+        check.translatesAutoresizingMaskIntoConstraints = NO;
+        UIImageSymbolConfiguration *ic = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIFontWeightSemibold];
+        check.image = [UIImage systemImageNamed:(selected ? @"checkmark.circle.fill" : @"circle") withConfiguration:ic];
+        check.tintColor = selected ? UIColor.systemBlueColor : UIColor.tertiaryLabelColor;
+        check.userInteractionEnabled = NO;
+
+        [btn addSubview:tl];
+        [btn addSubview:sl];
+        [btn addSubview:check];
+        [NSLayoutConstraint activateConstraints:@[
+            [btn.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+            [tl.topAnchor constraintEqualToAnchor:btn.topAnchor constant:7],
+            [tl.leadingAnchor constraintEqualToAnchor:btn.leadingAnchor constant:12],
+            [tl.trailingAnchor constraintLessThanOrEqualToAnchor:check.leadingAnchor constant:-8],
+            [sl.topAnchor constraintEqualToAnchor:tl.bottomAnchor constant:2],
+            [sl.leadingAnchor constraintEqualToAnchor:tl.leadingAnchor],
+            [sl.trailingAnchor constraintLessThanOrEqualToAnchor:check.leadingAnchor constant:-8],
+            [sl.bottomAnchor constraintEqualToAnchor:btn.bottomAnchor constant:-7],
+            [check.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor constant:-12],
+            [check.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor],
+            [check.widthAnchor constraintEqualToConstant:20],
+            [check.heightAnchor constraintEqualToConstant:20],
+        ]];
+        [self.settingsStack addArrangedSubview:btn];
+    }
+
+    UILabel *optHdr = [[UILabel alloc] init];
+    optHdr.text = @"悬浮球与外观设置";
+    optHdr.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    optHdr.textColor = UIColor.secondaryLabelColor;
+    [self.settingsStack addArrangedSubview:optHdr];
+
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    BOOL startVis = [shared boolForKey:kLCSwitcherStartVisibleKey];
+    BOOL autoDim = LCShouldAutoDimBall();
+    BOOL launchHint = [shared boolForKey:kLCSwitcherLaunchHintAlwaysKey];
+
+    [self.settingsStack addArrangedSubview:[self buildSettingToggleRowTitle:@"进入应用时自动显示悬浮球" isOn:startVis tag:1]];
+    [self.settingsStack addArrangedSubview:[self buildSettingToggleRowTitle:@"静置 3 秒后悬浮球半透明" isOn:autoDim tag:2]];
+    [self.settingsStack addArrangedSubview:[self buildSettingToggleRowTitle:@"每次进入应用顶部轻提示手势" isOn:launchHint tag:3]];
+
+    // Ball size row
+    UIView *sizeRow = [[UIView alloc] init];
+    sizeRow.backgroundColor = [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.65];
+    sizeRow.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) sizeRow.layer.cornerCurve = kCACornerCurveContinuous;
+    UILabel *sizeLbl = [[UILabel alloc] init];
+    sizeLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    sizeLbl.text = @"悬浮球大小";
+    sizeLbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    sizeLbl.textColor = UIColor.labelColor;
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"小", @"标准", @"大"]];
+    seg.translatesAutoresizingMaskIntoConstraints = NO;
+    id rawSz = [shared objectForKey:kLCSwitcherBallSizeKey];
+    NSInteger szIdx = rawSz ? MAX(0, MIN(2, [rawSz integerValue])) : 1;
+    seg.selectedSegmentIndex = szIdx;
+    [seg addTarget:self action:@selector(handleBallSizeChanged:) forControlEvents:UIControlEventValueChanged];
+    [sizeRow addSubview:sizeLbl];
+    [sizeRow addSubview:seg];
+    [NSLayoutConstraint activateConstraints:@[
+        [sizeRow.heightAnchor constraintEqualToConstant:44],
+        [sizeLbl.leadingAnchor constraintEqualToAnchor:sizeRow.leadingAnchor constant:12],
+        [sizeLbl.centerYAnchor constraintEqualToAnchor:sizeRow.centerYAnchor],
+        [seg.trailingAnchor constraintEqualToAnchor:sizeRow.trailingAnchor constant:-10],
+        [seg.centerYAnchor constraintEqualToAnchor:sizeRow.centerYAnchor],
+        [seg.widthAnchor constraintEqualToConstant:156],
+    ]];
+    [self.settingsStack addArrangedSubview:sizeRow];
+
+    UIButton *resetPosBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    resetPosBtn.backgroundColor = [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.65];
+    resetPosBtn.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) resetPosBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    [resetPosBtn setTitle:@"重置悬浮球默认贴边位置" forState:UIControlStateNormal];
+    resetPosBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    [resetPosBtn addTarget:self action:@selector(handleResetBallPositionTapped) forControlEvents:UIControlEventTouchUpInside];
+    [resetPosBtn.heightAnchor constraintEqualToConstant:40].active = YES;
+    [self.settingsStack addArrangedSubview:resetPosBtn];
+
+    UILabel *verLbl = [[UILabel alloc] init];
+    verLbl.text = [NSString stringWithFormat:@"LCQuickSwitcher v%@ · %@ · %@", LCQS_VERSION, LCQSGuestAppId() ?: @"Guest", LCNameForTriggerMode(gCachedTriggerMode)];
+    verLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    verLbl.textColor = UIColor.tertiaryLabelColor;
+    verLbl.textAlignment = NSTextAlignmentCenter;
+    verLbl.numberOfLines = 2;
+    [self.settingsStack addArrangedSubview:verLbl];
+
+    [self updatePanelSizingConstraints];
+}
+
+- (UIView *)buildSettingToggleRowTitle:(NSString *)title isOn:(BOOL)isOn tag:(NSInteger)tag {
+    UIView *row = [[UIView alloc] init];
+    row.backgroundColor = [UIColor.tertiarySystemFillColor colorWithAlphaComponent:0.65];
+    row.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) row.layer.cornerCurve = kCACornerCurveContinuous;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.text = title;
+    lbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    lbl.textColor = UIColor.labelColor;
+    lbl.numberOfLines = 1;
+
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    sw.on = isOn;
+    sw.tag = tag;
+    sw.transform = CGAffineTransformMakeScale(0.86, 0.86);
+    [sw addTarget:self action:@selector(handleSettingSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [row addSubview:lbl];
+    [row addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.heightAnchor constraintEqualToConstant:44],
+        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:12],
+        [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-6],
+        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-10],
+        [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    ]];
+    return row;
+}
+
+- (void)handleSettingsButtonTapped {
+    self.isShowingSettings = !self.isShowingSettings;
+    self.appsScrollView.hidden = self.isShowingSettings;
+    self.settingsScrollView.hidden = !self.isShowingSettings;
+    self.settingsButton.tintColor = self.isShowingSettings ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIFontWeightMedium];
+    [self.settingsButton setImage:[UIImage systemImageNamed:(self.isShowingSettings ? @"square.grid.2x2.fill" : @"gearshape.fill") withConfiguration:cfg] forState:UIControlStateNormal];
+    if (self.isShowingSettings) {
+        [self reloadPanelSettings];
+    } else {
+        [self reloadPanelApps];
+    }
+}
+
+- (void)handleTriggerOptionTapped:(UIButton *)sender {
+    NSInteger modeVal = sender.tag;
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    [shared setInteger:modeVal forKey:kLCSwitcherTriggerModeKey];
+    [shared synchronize];
+    LCRefreshSwitcherEnabledFlag();
+    UISelectionFeedbackGenerator *sel = [[UISelectionFeedbackGenerator alloc] init];
+    [sel selectionChanged];
+    [self reloadPanelSettings];
+}
+
+- (void)handleSettingSwitchChanged:(UISwitch *)sw {
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    if (sw.tag == 1) {
+        [shared setBool:sw.on forKey:kLCSwitcherStartVisibleKey];
+    } else if (sw.tag == 2) {
+        [shared setBool:sw.on forKey:kLCSwitcherAutoDimKey];
+    } else if (sw.tag == 3) {
+        [shared setBool:sw.on forKey:kLCSwitcherLaunchHintAlwaysKey];
+    }
+    [shared synchronize];
+}
+
+- (void)handleBallSizeChanged:(UISegmentedControl *)seg {
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    [shared setInteger:seg.selectedSegmentIndex forKey:kLCSwitcherBallSizeKey];
+    [shared synchronize];
+    [self updateBallSizeAnimated:YES];
+}
+
+- (void)handleResetBallPositionTapped {
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    [shared setDouble:1.0 forKey:kLCSwitcherNormXKey];
+    [shared setDouble:0.36 forKey:kLCSwitcherNormYKey];
+    [shared synchronize];
+    [self applySavedBallPositionAnimated:YES];
+    [self showToastWithText:@"已重置悬浮球默认位置" duration:1.5];
+}
+
 - (void)expandPanelAnimated:(BOOL)animated {
     if (!self.isBallVisible) return;
     [self.idleDimTimer invalidate];
     self.idleDimTimer = nil;
 
     self.isPanelExpanded = YES;
+    self.isShowingSettings = NO;
+    self.appsScrollView.hidden = NO;
+    self.settingsScrollView.hidden = YES;
+    self.settingsButton.tintColor = UIColor.secondaryLabelColor;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIFontWeightMedium];
+    [self.settingsButton setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:cfg] forState:UIControlStateNormal];
     [self reloadPanelApps];
 
     self.backdropView.hidden = NO;
@@ -1790,19 +2252,26 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     __weak UIWindow *_gestureWindow;
     __weak UITouch *_t1;
     __weak UITouch *_t2;
+    __weak UITouch *_t3;
     CGPoint _t1StartPos;
     CGPoint _t2StartPos;
+    CGPoint _t3StartPos;
     BOOL _t1Ended;
     BOOL _t2Ended;
-    CGPoint _t1EndPos;
-    CGPoint _t2EndPos;
+    BOOL _t3Ended;
     CFTimeInterval _firstFingerDownTime;
     CFTimeInterval _chordStartTime;
     CFTimeInterval _firstLiftTime;
     CFTimeInterval _firstTapEndTime;
     CFTimeInterval _lastToggleTimestamp;
+    CGPoint _t1EndPos;
+    CGPoint _t2EndPos;
     CGPoint _firstTapCentroid;
     NSInteger _completedTapCount;
+
+    BOOL _holdArmed;
+    uint64_t _holdGeneration;
+    BOOL _threeActive;
 
     LCEdgeSwipePhase _edgePhase;
     __weak UIWindow *_edgeWindow;
@@ -1816,6 +2285,7 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     NSString *_diagLastVia;
 
     BOOL _didApplyInitialVisibility;
+    BOOL _didShowLaunchHint;
 }
 
 + (instancetype)shared {
@@ -1827,48 +2297,119 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     return inst;
 }
 
-- (void)writeDiagSnapshot {
-    NSUserDefaults *shared = LCQSSharedDefaults();
-    if (!shared) return;
-    NSString *appId = LCQSGuestAppId() ?: @"?";
+- (void)writeDiagSnapshotAsyncIfNeeded {
+    NSString *appId = [LCQSGuestAppId() copy] ?: @"?";
+    NSInteger modeVal = (NSInteger)gCachedTriggerMode;
+    NSUInteger wins = _diagAttachedWindowCount;
+    NSUInteger maxT = _diagMaxTouchesSeen;
+    NSString *via = [_diagLastVia copy] ?: @"none";
+    NSUInteger trig = _diagTriggerCount;
+    BOOL vis = self.switcherVC.isBallVisible;
     CGRect ovBounds = self.overlayWindow ? self.overlayWindow.frame : CGRectZero;
-    NSString *diag = [NSString stringWithFormat:@"%@ | mt=%d mode=%ld wins=%lu maxTouch=%lu via=%@ trig=%lu vis=%d frame=%.0fx%.0f",
-                      appId,
-                      LCQSIsLiveProcess() ? 1 : 0,
-                      (long)gCachedTriggerMode,
-                      (unsigned long)_diagAttachedWindowCount,
-                      (unsigned long)_diagMaxTouchesSeen,
-                      _diagLastVia ?: @"none",
-                      (unsigned long)_diagTriggerCount,
-                      self.switcherVC.isBallVisible ? 1 : 0,
-                      ovBounds.size.width,
-                      ovBounds.size.height];
-    [shared setObject:diag forKey:kLCSwitcherDiagKey];
+    dispatch_queue_t q = gPrewarmQueue ?: dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_async(q, ^{
+        NSUserDefaults *shared = LCQSSharedDefaults();
+        if (!shared) return;
+        NSString *diag = [NSString stringWithFormat:@"v%@ | %@ | mt=%d mode=%ld wins=%lu maxTouch=%lu via=%@ trig=%lu vis=%d frame=%.0fx%.0f",
+                          LCQS_VERSION,
+                          appId,
+                          LCQSIsLiveProcess() ? 1 : 0,
+                          (long)modeVal,
+                          (unsigned long)wins,
+                          (unsigned long)maxT,
+                          via,
+                          (unsigned long)trig,
+                          vis ? 1 : 0,
+                          ovBounds.size.width,
+                          ovBounds.size.height];
+        [shared setObject:diag forKey:kLCSwitcherDiagKey];
+    });
+}
+
+- (void)prewarmAssetsInBackground {
+    dispatch_queue_t q = gPrewarmQueue ?: dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(q, ^{
+        UIImage *hostIcon = LCLoadHostAppIcon();
+        if (hostIcon) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf.switcherVC applyHostIconIfReady:hostIcon];
+            });
+        }
+        BOOL darkModeIcon = [LCQSSharedDefaults() boolForKey:@"darkModeIcon"];
+        NSArray<LCGuestSwitcherAppItem *> *items = LCLoadOtherSwitcherApps(NULL);
+        for (LCGuestSwitcherAppItem *item in items) {
+            NSString *cacheKey = [NSString stringWithFormat:@"%@|%d", item.relativeBundlePath, darkModeIcon ? 1 : 0];
+            if (gAppIconCache && ![gAppIconCache objectForKey:cacheKey]) {
+                UIImage *icon = LCLoadIconForSwitcherItem(item, darkModeIcon);
+                if (icon) {
+                    [gAppIconCache setObject:icon forKey:cacheKey];
+                }
+            }
+        }
+    });
+}
+
+- (void)showReadyHintIfNeeded {
+    if (_didShowLaunchHint || !gCachedEnabled) return;
+    UIWindowScene *ws = LCActiveWindowScene();
+    if (!ws) return;
+    NSUserDefaults *shared = LCQSSharedDefaults();
+    BOOL firstSeen = [shared boolForKey:kLCSwitcherFirstHintKey];
+    BOOL alwaysHint = [shared boolForKey:kLCSwitcherLaunchHintAlwaysKey];
+    if (firstSeen && !alwaysHint) return;
+    _didShowLaunchHint = YES;
+    if (!firstSeen) {
+        [shared setBool:YES forKey:kLCSwitcherFirstHintKey];
+    }
+    [self ensureOverlayWindowWithPreferredScene:ws];
+    LCGuestSwitcherWindow *win = self.overlayWindow;
+    if (!win || !self.switcherVC) return;
+    if (win.hidden) {
+        win.hidden = NO;
+        win.alpha = 1.0;
+    }
+    NSString *msg = [NSString stringWithFormat:@"%@ · %@（点开 ⚙ 可改手势）",
+                     LCQSLoc(@"lc.switcher.readyPrefix"),
+                     LCNameForTriggerMode(gCachedTriggerMode)];
+    [self.switcherVC showToastWithText:msg duration:2.6];
 }
 
 - (void)start {
+    if (!gAppIconCache) {
+        gAppIconCache = [NSCache new];
+        gAppIconCache.countLimit = 48;
+    }
+    if (!gPrewarmQueue) {
+        gPrewarmQueue = dispatch_queue_create("com.kdt.livecontainer.switcher.prewarm", DISPATCH_QUEUE_SERIAL);
+    }
     LCRefreshSwitcherEnabledFlag();
     _diagLastVia = @"init";
-    [self writeDiagSnapshot];
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(onSettingsOrAppActive) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [nc addObserver:self selector:@selector(onSettingsOrAppActive) name:NSUserDefaultsDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onUserDefaultsChanged) name:NSUserDefaultsDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onSceneActivated:) name:UISceneDidActivateNotification object:nil];
     [nc addObserver:self selector:@selector(onWindowDidBecomeVisibleOrKey:) name:UIWindowDidBecomeVisibleNotification object:nil];
     [nc addObserver:self selector:@selector(onWindowDidBecomeVisibleOrKey:) name:UIWindowDidBecomeKeyNotification object:nil];
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    [self prewarmAssetsInBackground];
+    [self writeDiagSnapshotAsyncIfNeeded];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self attachGestureRecognizerToAllWindows];
+        if (LCActiveWindowScene()) {
+            [self ensureOverlayWindowWithPreferredScene:nil];
+        }
         [self applyStartVisiblePreferenceIfNeeded];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.95 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self attachGestureRecognizerToAllWindows];
+        if (LCActiveWindowScene()) {
+            [self ensureOverlayWindowWithPreferredScene:nil];
+        }
         [self applyStartVisiblePreferenceIfNeeded];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self attachGestureRecognizerToAllWindows];
-        [self applyStartVisiblePreferenceIfNeeded];
+        [self showReadyHintIfNeeded];
     });
 }
 
@@ -1882,6 +2423,22 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     if (self.switcherVC && !self.switcherVC.isBallVisible) {
         [self.switcherVC showBallAnimated:YES showHint:NO fromRightEdge:NO suggestedCenterY:0.0];
     }
+}
+
+- (void)onUserDefaultsChanged {
+    BOOL prevEnabled = gCachedEnabled;
+    LCGuestSwitcherTriggerMode prevMode = gCachedTriggerMode;
+    BOOL enabled = LCRefreshSwitcherEnabledFlag();
+    if (prevEnabled == enabled && prevMode == gCachedTriggerMode) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!enabled && self.switcherVC.isBallVisible) {
+            [self.switcherVC hideBallAnimated:NO];
+        } else if (enabled) {
+            [self applyStartVisiblePreferenceIfNeeded];
+        }
+    });
 }
 
 - (void)onSettingsOrAppActive {
@@ -1900,14 +2457,16 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     UIWindowScene *ws = [note.object isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)note.object : LCActiveWindowScene();
     dispatch_async(dispatch_get_main_queue(), ^{
         [self attachGestureRecognizerToAllWindows];
+        if (ws) [self ensureOverlayWindowWithPreferredScene:ws];
         [self applyStartVisiblePreferenceIfNeeded];
+        [self showReadyHintIfNeeded];
         if (self.overlayWindow && ws && self.overlayWindow.windowScene != ws) {
             self.overlayWindow.windowScene = ws;
             CGRect b = ws.coordinateSpace.bounds;
             if (!CGRectIsEmpty(b)) {
                 self.overlayWindow.frame = b;
             }
-            if (!self.overlayWindow.hidden) {
+            if (!self.overlayWindow.hidden && self.switcherVC.isBallVisible) {
                 [self.switcherVC applySavedBallPositionAnimated:NO];
             }
         }
@@ -1916,7 +2475,7 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
 
 - (void)onWindowDidBecomeVisibleOrKey:(NSNotification *)note {
     UIWindow *win = [note.object isKindOfClass:UIWindow.class] ? (UIWindow *)note.object : nil;
-    if (win) {
+    if (win && !objc_getAssociatedObject(win, kLCWindowHookStateKey)) {
         [self attachGestureRecognizerToWindow:win];
     }
 }
@@ -1926,20 +2485,26 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *win in ws.windows) {
-            [self attachGestureRecognizerToWindow:win];
+            if (!objc_getAssociatedObject(win, kLCWindowHookStateKey)) {
+                [self attachGestureRecognizerToWindow:win];
+            }
         }
     }
 }
 
 - (void)attachGestureRecognizerToWindow:(UIWindow *)win {
-    if (!win || LCIsKeyboardOrInternalSystemWindow(win)) return;
-    if ([win isKindOfClass:LCGuestSwitcherWindow.class]) return;
+    if (!win) return;
+    if (objc_getAssociatedObject(win, kLCWindowHookStateKey)) return;
+
+    if (LCIsKeyboardOrInternalSystemWindow(win) || [win isKindOfClass:LCGuestSwitcherWindow.class]) {
+        objc_setAssociatedObject(win, kLCWindowHookStateKey, @(-1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
 
     if (!win.multipleTouchEnabled) {
         win.multipleTouchEnabled = YES;
     }
 
-    BOOL didAttach = NO;
     if (objc_getAssociatedObject(win, kLCSwitcherTapGRKey) == nil) {
         LCPassiveTwoFingerDoubleTapGR *tap = [[LCPassiveTwoFingerDoubleTapGR alloc] initWithTarget:self action:@selector(handleWindowTwoFingerDoubleTap:)];
         tap.numberOfTouchesRequired = 2;
@@ -1950,7 +2515,7 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         tap.delegate = self;
         [win addGestureRecognizer:tap];
         objc_setAssociatedObject(win, kLCSwitcherTapGRKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        didAttach = YES;
+        _diagAttachedWindowCount++;
     }
 
     if (objc_getAssociatedObject(win, kLCSwitcherEdgeGRKey) == nil) {
@@ -1966,10 +2531,7 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         objc_setAssociatedObject(win, kLCSwitcherEdgeGRKey, edgePan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    if (didAttach) {
-        _diagAttachedWindowCount++;
-        [self writeDiagSnapshot];
-    }
+    objc_setAssociatedObject(win, kLCWindowHookStateKey, @(1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
@@ -2027,9 +2589,9 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
 - (void)ensureOverlayWindowWithPreferredScene:(nullable UIWindowScene *)preferredScene {
     UIWindowScene *ws = preferredScene ?: LCActiveWindowScene();
     if (!ws) {
-        for (UIWindow *existingWin in UIApplication.sharedApplication.windows) {
-            if (existingWin.windowScene) {
-                ws = existingWin.windowScene;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:UIWindowScene.class]) {
+                ws = (UIWindowScene *)s;
                 break;
             }
         }
@@ -2039,7 +2601,7 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
             self.overlayWindow.windowScene = ws;
         }
         CGRect bounds = ws ? ws.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
-        if (!CGRectIsEmpty(bounds)) {
+        if (!CGRectIsEmpty(bounds) && !CGRectEqualToRect(self.overlayWindow.frame, bounds)) {
             self.overlayWindow.frame = bounds;
         }
         return;
@@ -2071,29 +2633,37 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [win addSubview:vc.view];
     }
+    if (gCachedHostIcon) {
+        [vc applyHostIconIfReady:gCachedHostIcon];
+    }
 
     self.switcherVC = vc;
     self.overlayWindow = win;
+    objc_setAssociatedObject(win, kLCWindowHookStateKey, @(-1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 - (void)triggerToggleFromWindow:(nullable UIWindow *)sourceWindow fromRightEdge:(BOOL)fromRightEdge suggestedCenterY:(CGFloat)suggestedY {
-    if (!LCRefreshSwitcherEnabledFlag()) return;
+    if (!gCachedEnabled) return;
     CFTimeInterval now = CACurrentMediaTime();
-    if ((now - _lastToggleTimestamp) < 0.50) {
+    if ((now - _lastToggleTimestamp) < 0.45) {
         return;
     }
     _lastToggleTimestamp = now;
     _completedTapCount = 0;
+    _holdArmed = NO;
+    _holdGeneration++;
+    _threeActive = NO;
     _phase = LCGesturePhaseIdle;
     _t1 = nil;
     _t2 = nil;
+    _t3 = nil;
     _t1Ended = NO;
     _t2Ended = NO;
+    _t3Ended = NO;
     _diagTriggerCount++;
 
     [self ensureOverlayWindowWithPreferredScene:sourceWindow.windowScene];
     [self.switcherVC toggleBallVisibilityAnimated:YES fromRightEdge:fromRightEdge suggestedCenterY:suggestedY];
-    [self writeDiagSnapshot];
 }
 
 static CGPoint LCScreenPointForTouch(UITouch *touch) {
@@ -2256,7 +2826,14 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
     UIWindow *targetWin = nil;
     for (UITouch *t in event.allTouches) {
         UIWindow *w = t.window;
-        if (w && !LCIsKeyboardOrInternalSystemWindow(w) && ![w isKindOfClass:LCGuestSwitcherWindow.class]) {
+        if (w) {
+            NSNumber *state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+            if (state && state.integerValue == -1) continue;
+            if (!state) {
+                [self attachGestureRecognizerToWindow:w];
+                state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+                if (state.integerValue == -1) continue;
+            }
             targetWin = w;
             break;
         }
@@ -2265,17 +2842,152 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
             if (![s isKindOfClass:UIWindowScene.class]) continue;
             for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                if (!w.hidden && !LCIsKeyboardOrInternalSystemWindow(w) && ![w isKindOfClass:LCGuestSwitcherWindow.class]) {
-                    targetWin = w;
-                    if (w.isKeyWindow) break;
+                if (w.hidden) continue;
+                NSNumber *state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+                if (state && state.integerValue == -1) continue;
+                if (!state) {
+                    [self attachGestureRecognizerToWindow:w];
+                    state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+                    if (state.integerValue == -1) continue;
                 }
+                targetWin = w;
+                if (w.isKeyWindow) break;
             }
             if (targetWin.isKeyWindow) break;
         }
     }
     if (!targetWin) return;
-    [self attachGestureRecognizerToWindow:targetWin];
     [self observeTouchesEvent:event fromWindow:targetWin viaSource:@"app"];
+}
+
+- (void)cancelPendingHold {
+    if (_holdArmed) {
+        _holdArmed = NO;
+        _holdGeneration++;
+    }
+}
+
+- (void)observeTwoFingerHoldWithWindow:(UIWindow *)window activeTouches:(NSArray<UITouch *> *)active anyCancelled:(BOOL)anyCancelled now:(CFTimeInterval)now {
+    if (_gestureWindow && _gestureWindow != window && _phase != LCGesturePhaseIdle) {
+        return;
+    }
+    if (anyCancelled || active.count > 2) {
+        [self cancelPendingHold];
+        [self resetToCooldownOrIdleWithActiveCount:active.count];
+        return;
+    }
+    if (_phase == LCGesturePhaseCooldownUntilAllLifted) {
+        if (active.count == 0) {
+            _phase = LCGesturePhaseIdle;
+            _gestureWindow = nil;
+        }
+        return;
+    }
+    if (active.count == 2) {
+        UITouch *a = active[0];
+        UITouch *b = active[1];
+        if (!_holdArmed) {
+            _gestureWindow = window;
+            _t1 = a;
+            _t2 = b;
+            _t1StartPos = LCScreenPointForTouch(a);
+            _t2StartPos = LCScreenPointForTouch(b);
+            _chordStartTime = now;
+            _holdArmed = YES;
+            uint64_t gen = ++_holdGeneration;
+            __weak typeof(self) weakSelf = self;
+            __weak UIWindow *weakWin = window;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || !strongSelf->_holdArmed || strongSelf->_holdGeneration != gen) return;
+                strongSelf->_holdArmed = NO;
+                strongSelf->_phase = LCGesturePhaseCooldownUntilAllLifted;
+                [strongSelf triggerToggleFromWindow:weakWin fromRightEdge:NO suggestedCenterY:0.0];
+            });
+        } else {
+            if ((a != _t1 && a != _t2) || (b != _t1 && b != _t2)) {
+                [self cancelPendingHold];
+                [self resetToCooldownOrIdleWithActiveCount:active.count];
+                return;
+            }
+            CGPoint p1 = LCScreenPointForTouch(_t1);
+            CGPoint p2 = LCScreenPointForTouch(_t2);
+            if (LCDistanceBetweenPoints(p1, _t1StartPos) > 28.0 || LCDistanceBetweenPoints(p2, _t2StartPos) > 28.0) {
+                [self cancelPendingHold];
+                [self resetToCooldownOrIdleWithActiveCount:active.count];
+            }
+        }
+    } else {
+        [self cancelPendingHold];
+        if (active.count == 0) {
+            _phase = LCGesturePhaseIdle;
+            _gestureWindow = nil;
+        }
+    }
+}
+
+- (void)observeThreeFingerTapWithWindow:(UIWindow *)window activeTouches:(NSArray<UITouch *> *)active allTouches:(NSSet<UITouch *> *)allTouches anyCancelled:(BOOL)anyCancelled now:(CFTimeInterval)now {
+    if (anyCancelled || active.count > 3) {
+        _threeActive = NO;
+        [self resetToCooldownOrIdleWithActiveCount:active.count];
+        return;
+    }
+    if (_phase == LCGesturePhaseCooldownUntilAllLifted) {
+        if (active.count == 0) {
+            _threeActive = NO;
+            _phase = LCGesturePhaseIdle;
+            _gestureWindow = nil;
+        }
+        return;
+    }
+    if (!_threeActive) {
+        if (active.count == 1 && active[0].phase == UITouchPhaseBegan) {
+            _firstFingerDownTime = now;
+            _gestureWindow = window;
+        } else if (active.count == 3 && (_firstFingerDownTime == 0 || (now - _firstFingerDownTime) <= 0.28)) {
+            _gestureWindow = window;
+            _threeActive = YES;
+            _t1 = active[0]; _t2 = active[1]; _t3 = active[2];
+            _t1StartPos = LCScreenPointForTouch(_t1);
+            _t2StartPos = LCScreenPointForTouch(_t2);
+            _t3StartPos = LCScreenPointForTouch(_t3);
+            _t1Ended = NO; _t2Ended = NO; _t3Ended = NO;
+            _chordStartTime = now;
+        } else if (active.count == 0) {
+            _firstFingerDownTime = 0;
+            _gestureWindow = nil;
+        }
+        return;
+    }
+
+    if ((now - _chordStartTime) > 0.48) {
+        _threeActive = NO;
+        [self resetToCooldownOrIdleWithActiveCount:active.count];
+        return;
+    }
+    for (UITouch *t in allTouches) {
+        CGPoint pt = LCScreenPointForTouch(t);
+        if (t == _t1) {
+            if (LCDistanceBetweenPoints(pt, _t1StartPos) > 60.0) { _threeActive = NO; [self resetToCooldownOrIdleWithActiveCount:active.count]; return; }
+            if (t.phase == UITouchPhaseEnded) _t1Ended = YES;
+        } else if (t == _t2) {
+            if (LCDistanceBetweenPoints(pt, _t2StartPos) > 60.0) { _threeActive = NO; [self resetToCooldownOrIdleWithActiveCount:active.count]; return; }
+            if (t.phase == UITouchPhaseEnded) _t2Ended = YES;
+        } else if (t == _t3) {
+            if (LCDistanceBetweenPoints(pt, _t3StartPos) > 60.0) { _threeActive = NO; [self resetToCooldownOrIdleWithActiveCount:active.count]; return; }
+            if (t.phase == UITouchPhaseEnded) _t3Ended = YES;
+        }
+    }
+    if (_t1Ended && _t2Ended && _t3Ended && active.count == 0) {
+        _threeActive = NO;
+        _firstFingerDownTime = 0;
+        _t1 = nil; _t2 = nil; _t3 = nil;
+        _phase = LCGesturePhaseIdle;
+        __weak UIWindow *weakWin = window;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self triggerToggleFromWindow:weakWin fromRightEdge:NO suggestedCenterY:0.0];
+        });
+    }
 }
 
 - (void)observeTouchesEvent:(UIEvent *)event fromWindow:(UIWindow *)window viaSource:(NSString *)viaSource {
@@ -2288,7 +3000,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
     if (allTouches.count == 0) return;
 
     CFTimeInterval now = CACurrentMediaTime();
-    NSMutableArray<UITouch *> *active = [NSMutableArray arrayWithCapacity:2];
+    NSMutableArray<UITouch *> *active = [NSMutableArray arrayWithCapacity:3];
     BOOL anyCancelled = NO;
 
     for (UITouch *touch in allTouches) {
@@ -2307,16 +3019,23 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         }
     }
 
-    if (active.count > _diagMaxTouchesSeen || (![_diagLastVia isEqualToString:@"app"] && ![_diagLastVia isEqualToString:@"win"] && ![_diagLastVia isEqualToString:@"tapGR"])) {
-        if (active.count > _diagMaxTouchesSeen) {
-            _diagMaxTouchesSeen = active.count;
-        }
-        _diagLastVia = viaSource;
-        [self writeDiagSnapshot];
+    if (active.count > _diagMaxTouchesSeen) {
+        _diagMaxTouchesSeen = active.count;
     }
+    _diagLastVia = viaSource;
 
     if (LCTriggerAllowsEdgeSwipe()) {
         [self observeRightEdgeSwipeEvent:event fromWindow:window activeTouches:active allTouches:allTouches anyCancelled:anyCancelled now:now];
+    }
+
+    if (LCTriggerAllowsTwoFingerHold()) {
+        [self observeTwoFingerHoldWithWindow:window activeTouches:active anyCancelled:anyCancelled now:now];
+        return;
+    }
+
+    if (LCTriggerAllowsThreeFingerTap()) {
+        [self observeThreeFingerTapWithWindow:window activeTouches:active allTouches:allTouches anyCancelled:anyCancelled now:now];
+        return;
     }
 
     if (!LCTriggerAllowsTwoFingerDoubleTap()) {
@@ -2332,7 +3051,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         return;
     }
 
-    if (_phase == LCGesturePhaseWaitingSecondTap && (now - _firstTapEndTime) > 0.75) {
+    if (_phase == LCGesturePhaseWaitingSecondTap && (now - _firstTapEndTime) > 0.58) {
         _completedTapCount = 0;
         _phase = LCGesturePhaseIdle;
         _gestureWindow = nil;
@@ -2388,7 +3107,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                 [self resetToCooldownOrIdleWithActiveCount:active.count];
                 break;
             }
-            if ((now - _firstFingerDownTime) > 0.30) {
+            if ((now - _firstFingerDownTime) > 0.28) {
                 [self resetToCooldownOrIdleWithActiveCount:active.count];
                 break;
             }
@@ -2396,7 +3115,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                 UITouch *a = active[0];
                 UITouch *b = active[1];
                 UITouch *t2 = (a == t1) ? b : ((b == t1) ? a : nil);
-                if (!t2 || LCDistanceBetweenPoints(LCScreenPointForTouch(t1), _t1StartPos) > 56.0) {
+                if (!t2 || LCDistanceBetweenPoints(LCScreenPointForTouch(t1), _t1StartPos) > 68.0) {
                     [self resetToCooldownOrIdleWithActiveCount:active.count];
                     break;
                 }
@@ -2410,7 +3129,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
             } else if (active.count == 0) {
                 [self resetToCooldownOrIdleWithActiveCount:0];
             } else if (active.count == 1) {
-                if (LCDistanceBetweenPoints(LCScreenPointForTouch(active[0]), _t1StartPos) > 56.0) {
+                if (LCDistanceBetweenPoints(LCScreenPointForTouch(active[0]), _t1StartPos) > 68.0) {
                     [self resetToCooldownOrIdleWithActiveCount:active.count];
                 }
             }
@@ -2418,11 +3137,11 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         }
 
         case LCGesturePhaseChordActive: {
-            if ((now - _chordStartTime) > 0.55) {
+            if ((now - _chordStartTime) > 0.48) {
                 [self resetToCooldownOrIdleWithActiveCount:active.count];
                 break;
             }
-            if (_firstLiftTime > 0 && (now - _firstLiftTime) > 0.28) {
+            if (_firstLiftTime > 0 && (now - _firstLiftTime) > 0.25) {
                 [self resetToCooldownOrIdleWithActiveCount:active.count];
                 break;
             }
@@ -2432,7 +3151,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
             for (UITouch *touch in allTouches) {
                 if (touch == t1) {
                     CGPoint pt = LCScreenPointForTouch(touch);
-                    if (LCDistanceBetweenPoints(pt, _t1StartPos) > 56.0) {
+                    if (LCDistanceBetweenPoints(pt, _t1StartPos) > 68.0) {
                         [self resetToCooldownOrIdleWithActiveCount:active.count];
                         return;
                     }
@@ -2443,7 +3162,7 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                     }
                 } else if (touch == t2) {
                     CGPoint pt = LCScreenPointForTouch(touch);
-                    if (LCDistanceBetweenPoints(pt, _t2StartPos) > 56.0) {
+                    if (LCDistanceBetweenPoints(pt, _t2StartPos) > 68.0) {
                         [self resetToCooldownOrIdleWithActiveCount:active.count];
                         return;
                     }
@@ -2472,13 +3191,10 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                     _firstTapCentroid = centroid;
                     _phase = LCGesturePhaseWaitingSecondTap;
                 } else {
-                    if (LCDistanceBetweenPoints(centroid, _firstTapCentroid) <= 220.0) {
+                    if (LCDistanceBetweenPoints(centroid, _firstTapCentroid) <= 260.0) {
                         _completedTapCount = 0;
                         _phase = LCGesturePhaseCooldownUntilAllLifted;
-                        __weak UIWindow *weakWin = window;
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self triggerToggleFromWindow:weakWin fromRightEdge:NO suggestedCenterY:0.0];
-                        });
+                        [self triggerToggleFromWindow:window fromRightEdge:NO suggestedCenterY:0.0];
                     } else {
                         _completedTapCount = 1;
                         _firstTapEndTime = now;
@@ -2497,19 +3213,42 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
 #pragma mark - UIView Multi-Touch Pass-Through + UIApplication / UIWindow sendEvent Swizzle
 
 static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
-    if (!view || [view isKindOfClass:UIControl.class] || [view isKindOfClass:LCGuestSwitcherWindow.class]) return NO;
+    if (!view ||
+        [view isKindOfClass:UIControl.class] ||
+        [view isKindOfClass:LCGuestSwitcherWindow.class] ||
+        [view isKindOfClass:UITextView.class] ||
+        [view conformsToProtocol:@protocol(UITextInput)]) {
+        return NO;
+    }
     UIWindow *ownerWin = [view isKindOfClass:UIWindow.class] ? (UIWindow *)view : view.window;
-    if (ownerWin && LCIsKeyboardOrInternalSystemWindow(ownerWin)) return NO;
+    if (ownerWin) {
+        NSNumber *state = objc_getAssociatedObject(ownerWin, kLCWindowHookStateKey);
+        if (state && state.integerValue == -1) return NO;
+    }
     Class cls = view.class;
     if (cls == UIView.class || [view isKindOfClass:UIWindow.class]) {
-        return YES;
+        return ownerWin ? !LCIsKeyboardOrInternalSystemWindow(ownerWin) : YES;
     }
+    os_unfair_lock_lock(&gClassCacheLock);
+    if (!gSafeMultiTouchClassCache) {
+        gSafeMultiTouchClassCache = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+    }
+    void *cached = (void *)CFDictionaryGetValue(gSafeMultiTouchClassCache, (__bridge const void *)cls);
+    os_unfair_lock_unlock(&gClassCacheLock);
+    if (cached) {
+        return ((intptr_t)cached == 1);
+    }
+
     NSString *name = NSStringFromClass(cls);
-    return [name containsString:@"HostingView"] ||
-           [name isEqualToString:@"UITransitionView"] ||
-           [name isEqualToString:@"UILayoutContainerView"] ||
-           [name isEqualToString:@"UIViewControllerWrapperView"] ||
-           [name isEqualToString:@"UIDropShadowView"];
+    BOOL safe = !([name hasPrefix:@"UIKeyboard"] ||
+                  [name hasPrefix:@"UIRemoteKeyboard"] ||
+                  [name hasPrefix:@"_UISystem"] ||
+                  [name hasPrefix:@"UIAlertController"] ||
+                  [name containsString:@"Picker"]);
+    os_unfair_lock_lock(&gClassCacheLock);
+    CFDictionarySetValue(gSafeMultiTouchClassCache, (__bridge const void *)cls, (const void *)(intptr_t)(safe ? 1 : -1));
+    os_unfair_lock_unlock(&gClassCacheLock);
+    return safe;
 }
 
 @implementation UIView (LCGuestFloatingSwitcherMultiTouchHook)
@@ -2517,7 +3256,7 @@ static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
 - (BOOL)lc_switcher_isMultipleTouchEnabled {
     BOOL orig = [self lc_switcher_isMultipleTouchEnabled];
     if (orig) return YES;
-    if (gCachedEnabled && LCTriggerAllowsTwoFingerDoubleTap() && LCIsSafeMultiTouchContainerView(self)) {
+    if (gCachedEnabled && LCTriggerNeedsMultiTouch() && LCIsSafeMultiTouchContainerView(self)) {
         return YES;
     }
     return NO;
@@ -2545,12 +3284,14 @@ static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
 @implementation UIWindow (LCGuestFloatingSwitcherHook)
 
 - (void)lc_switcher_windowSendEvent:(UIEvent *)event {
-    if (gCachedEnabled && event.type == UIEventTypeTouches && !LCIsKeyboardOrInternalSystemWindow(self)) {
-        if (![self isKindOfClass:LCGuestSwitcherWindow.class]) {
+    if (gCachedEnabled && event.type == UIEventTypeTouches) {
+        NSNumber *state = objc_getAssociatedObject(self, kLCWindowHookStateKey);
+        if (!state) {
             [[LCGuestFloatingSwitcherManager shared] attachGestureRecognizerToWindow:self];
-            if (!gHandlingAppSendEvent) {
-                [[LCGuestFloatingSwitcherManager shared] observeTouchesEvent:event fromWindow:self viaSource:@"win"];
-            }
+            state = objc_getAssociatedObject(self, kLCWindowHookStateKey);
+        }
+        if ((!state || state.integerValue == 1) && !gHandlingAppSendEvent) {
+            [[LCGuestFloatingSwitcherManager shared] observeTouchesEvent:event fromWindow:self viaSource:@"win"];
         }
     }
     [self lc_switcher_windowSendEvent:event];
