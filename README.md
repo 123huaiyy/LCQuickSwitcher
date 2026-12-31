@@ -8,7 +8,7 @@ LiveContainer 应用内快速切换悬浮球模块（独立 iOS `arm64` `.dylib`
 - **多种呼出方式**：支持双指双击、双指长按（0.35s）、三指轻点、侧边滑入，以及双指双击 + 侧滑组合触发（兼容先落一指再落第二指及主流全屏游戏/SwiftUI 页面）。
 - **面板内设置与快速切换**：点击悬浮球展开面板，可直接切换其他已安装应用、内置 SideStore / StikDebug 或返回 LiveContainer 主界面；点击面板右上角设置图标可直接切换触发手势、尺寸、默认显隐等选项。
 - **双模式兼容**：支持 LiveContainer 单任务模式与多任务（`LiveProcess`）模式，支持拖动停靠、异步图标预热与低开销手势识别。
-- **低侵入独立模块**：仅链接 Apple 系统框架，不修改客体应用与游戏数据；在 LiveContainer 宿主界面加载时自动跳过。
+- **低侵入独立模块**：仅链接 Apple 系统框架，不修改客体应用与游戏数据；在宿主界面仅接收虚拟窗口返回请求，不安装悬浮界面。
 
 ## 使用方式
 
@@ -17,7 +17,7 @@ LiveContainer 应用内快速切换悬浮球模块（独立 iOS `arm64` `.dylib`
 
 ### 方式二：手动导入单模块
 1. 从 [Releases](https://github.com/123huaiyy/LCQuickSwitcher/releases/latest) 下载 `LCQuickSwitcher.dylib`。
-2. 在 LiveContainer 中导入至 `Tweaks`（全局注入模块）即可在客体应用内生效。
+2. 官方 LC 3.8.18 请导入 `Tweaks/global`，进入该目录重签并重启。旧版使用原全局目录。不要仅放在 UIAddOns。进入客体应用后默认双指双击呼出。多任务请启用 LC 多任务模式与「向 LC 注入模块」，从应用列表重新启动应用。虚拟窗口返回依赖宿主加载本模块。可见列表受 LC 共享范围限制，切换方式由目标应用的多任务设置决定。
 
 ## 从源码构建（macOS + Xcode）
 

@@ -6,8 +6,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <notify.h>
 
-#define LCQS_VERSION @"1.1.0"
+#define LCQS_VERSION @"1.1.1"
 
 static NSString *const kLCSwitcherEnabledKey = @"LCGuestFloatingSwitcherEnabled";
 static NSString *const kLCSwitcherStartVisibleKey = @"LCGuestFloatingSwitcherStartVisible";
@@ -104,6 +105,50 @@ static inline BOOL LCQSSideStoreExist(void) {
 
 static inline BOOL LCQSStikDebugExist(void) {
     return LCQSDefaultsBool(@selector(stikDebugExist));
+}
+
+// Bundled builds provide their own catalog and IPC receiver. Stock LC does not.
+static BOOL LCQSHasBundledBridge(void) {
+    NSBundle *host = LCQSMainBundle();
+    NSString *root = host.bundlePath;
+    if ([root.pathExtension isEqualToString:@"appex"]) {
+        root = root.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    }
+    return root.length && [NSFileManager.defaultManager fileExistsAtPath:
+        [root stringByAppendingPathComponent:@"Frameworks/LCQuickSwitcher.dylib"]];
+}
+
+static NSString *LCQSReturnKey(void) {
+    NSString *scheme = LCQSAppUrlScheme();
+    return scheme.length ? [@"com.lcquickswitcher.return." stringByAppendingString:scheme] : nil;
+}
+
+// Only the host can minimize its virtual windows. No guest-provided launch
+// parameters are interpreted here. App launches use LC's normal URL handling.
+static void LCQSRegisterReturnHandler(void) {
+    if (LCQSIsLiveProcess() || LCQSIsSideStore() || LCQSIsStikDebug() ||
+        LCQSHasBundledBridge() || !NSClassFromString(@"LCUtils") ||
+        ![LCQSMainBundle().bundlePath isEqualToString:NSBundle.mainBundle.bundlePath]) return;
+    NSString *key = LCQSReturnKey();
+    if (!key) return;
+    static int token;
+    notify_register_dispatch(key.UTF8String, &token, dispatch_get_main_queue(), ^(int unused) {
+        NSUserDefaults *defaults = LCQSSharedDefaults();
+        [defaults synchronize];
+        double stamp = [defaults doubleForKey:key];
+        if (!stamp || fabs(CFAbsoluteTimeGetCurrent() - stamp) > 3) return;
+        [defaults removeObjectForKey:key];
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        Class cls = NSClassFromString(@"LiveContainerSwiftUI.MultitaskDockManager") ?:
+                    NSClassFromString(@"MultitaskDockManager");
+        SEL shared = NSSelectorFromString(@"shared");
+        if (![cls respondsToSelector:shared]) return;
+        id dock = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+        SEL minimize = NSSelectorFromString(@"minimizeAllWindowsExcept:");
+        if ([dock respondsToSelector:minimize]) {
+            ((void (*)(id,SEL,id))objc_msgSend)(dock, minimize, nil);
+        }
+    });
 }
 
 static NSString *LCQSLoc(NSString *key) {
@@ -511,7 +556,7 @@ static NSArray<LCGuestSwitcherAppItem *> *LCLoadOtherSwitcherApps(NSString **cur
             NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
             if (![infoPlist isKindOfClass:NSDictionary.class]) continue;
             NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]] ?: @{};
-            if ([lcInfo[@"isHidden"] boolValue]) continue;
+            if (!lcInfo.count || [lcInfo[@"isHidden"] boolValue]) continue;
             if ([lcInfo[@"is32bitEmulator"] boolValue]) continue;
 
             NSString *dedupeKey = [NSString stringWithFormat:@"%@|%@", isShared ? @"1" : @"0", entry];
@@ -560,8 +605,9 @@ static NSArray<LCGuestSwitcherAppItem *> *LCLoadOtherSwitcherApps(NSString **cur
         }
     };
 
-    if (!LCQSIsLiveProcess()) {
-        if (docPath.length > 0) {
+    if (!LCQSIsLiveProcess() || !LCQSHasBundledBridge()) {
+        // LiveProcess may only read shared apps. Never fall back to guest HOME.
+        if (docPath.length > 0 && (!LCQSIsLiveProcess() || getenv("LC_HOME_PATH"))) {
             scanAppsFolder([docPath stringByAppendingPathComponent:@"Applications"], NO);
         }
         if (groupLC.length > 0) {
@@ -611,6 +657,7 @@ static NSArray<LCGuestSwitcherAppItem *> *LCLoadOtherSwitcherApps(NSString **cur
         return [a.displayName localizedStandardCompare:b.displayName];
     }];
 
+    if (LCQSIsLiveProcess() && !LCQSHasBundledBridge()) return userApps;
     if (LCQSSideStoreExist() && !isSideStore) {
         LCGuestSwitcherAppItem *ss = [LCGuestSwitcherAppItem new];
         ss.relativeBundlePath = @"builtinSideStore";
@@ -719,7 +766,16 @@ static void LCPostMultitaskSwitcherAction(NSString *action, NSString * _Nullable
 
 static void LCReturnToLiveContainerUI(void) {
     if (LCQSIsLiveProcess()) {
-        LCPostMultitaskSwitcherAction(@"returnToUI", nil, nil);
+        if (LCQSHasBundledBridge()) {
+            LCPostMultitaskSwitcherAction(@"returnToUI", nil, nil);
+        } else {
+            NSString *key = LCQSReturnKey();
+            if (!key) return;
+            NSUserDefaults *defaults = LCQSSharedDefaults();
+            [defaults setDouble:CFAbsoluteTimeGetCurrent() forKey:key];
+            [defaults synchronize];
+            notify_post(key.UTF8String);
+        }
         return;
     }
     NSUserDefaults *lcDefaults = LCQSUserDefaults();
@@ -743,8 +799,22 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     if (!item || item.relativeBundlePath.length == 0) return;
 
     if (LCQSIsLiveProcess()) {
-        if (onWillLeave) onWillLeave();
-        LCPostMultitaskSwitcherAction(@"launchApp", item.relativeBundlePath, item.containerFolderName);
+        if (LCQSHasBundledBridge()) {
+            if (onWillLeave) onWillLeave();
+            LCPostMultitaskSwitcherAction(@"launchApp", item.relativeBundlePath, item.containerFolderName);
+            return;
+        }
+        NSString *scheme = LCQSAppUrlScheme();
+        if (!scheme.length || item.isBuiltIn) return;
+        NSURLComponents *url = [NSURLComponents new];
+        url.scheme = scheme;
+        url.host = @"livecontainer-launch";
+        // Let LC resolve the current container, lock state and multitask preference.
+        url.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name" value:item.relativeBundlePath]];
+        if (!url.URL) return;
+        [UIApplication.sharedApplication openURL:url.URL options:@{} completionHandler:^(BOOL opened) {
+            if (opened && onWillLeave) onWillLeave();
+        }];
         return;
     }
 
@@ -845,13 +915,38 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 @end
 
 @interface LCGuestSwitcherAppCell : UIControl
+@property (nonatomic) CGPoint touchOrigin;
 @property (nonatomic, strong) LCGuestSwitcherAppItem *item;
 @property (nonatomic, strong) UIImageView *iconImageView;
 - (instancetype)initWithItem:(LCGuestSwitcherAppItem *)item icon:(nullable UIImage *)icon;
 - (void)applyLoadedIconImage:(UIImage *)icon;
 @end
 
+@interface LCQSAppScrollView : UIScrollView
+@end
+
+@implementation LCQSAppScrollView
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    if ([view isKindOfClass:LCGuestSwitcherAppCell.class]) return YES;
+    return [super touchesShouldCancelInContentView:view];
+}
+@end
+
 @implementation LCGuestSwitcherAppCell
+
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    self.touchOrigin = [touch locationInView:nil];
+    return [super beginTrackingWithTouch:touch withEvent:event];
+}
+
+- (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGPoint p = [touch locationInView:nil];
+    if (hypot(p.x - self.touchOrigin.x, p.y - self.touchOrigin.y) > 9) {
+        self.highlighted = NO;
+        return NO;
+    }
+    return [super continueTrackingWithTouch:touch withEvent:event];
+}
 
 - (instancetype)initWithItem:(LCGuestSwitcherAppItem *)item icon:(nullable UIImage *)icon {
     self = [super initWithFrame:CGRectZero];
@@ -1222,11 +1317,11 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
     bodyContainer.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:bodyContainer];
 
-    UIScrollView *scroll = [[UIScrollView alloc] init];
+    UIScrollView *scroll = [[LCQSAppScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.showsVerticalScrollIndicator = YES;
-    scroll.alwaysBounceVertical = NO;
-    scroll.delaysContentTouches = NO;
+    scroll.alwaysBounceVertical = YES;
+    scroll.delaysContentTouches = YES;
     scroll.canCancelContentTouches = YES;
     [bodyContainer addSubview:scroll];
     self.appsScrollView = scroll;
@@ -3309,7 +3404,11 @@ static void LCQuickSwitcherConstructor(void) {
 }
 
 void LCInstallGuestFloatingSwitcherIfNeeded(void) {
-    if (gSwitcherInstalled || !LCQSGuestAppId()) return;
+    if (gSwitcherInstalled) return;
+    if (!LCQSGuestAppId()) {
+        LCQSRegisterReturnHandler();
+        return;
+    }
     gSwitcherInstalled = YES;
 
     [[LCGuestFloatingSwitcherManager shared] start];
